@@ -8,3 +8,6 @@ xcuserdata/
 
 # macOS
 .DS_Store
+
+# rebuild.command が保存する署名情報（Team ID / Bundle ID）
+.yomiage-signing
