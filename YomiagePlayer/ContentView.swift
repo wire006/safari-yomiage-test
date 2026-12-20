@@ -17,6 +17,12 @@ struct ContentView: View {
     @State private var sliderValue: Double = 0
     // ファイル取り込み（書類ピッカー）の表示状態。
     @State private var showingImporter = false
+    // 読み込めなかったファイルの通知。
+    @State private var showingImportError = false
+    @State private var importErrorMessage = ""
+    // プレイリスト：全削除の確認、並べ替えモード。
+    @State private var showingClearConfirm = false
+    @State private var playlistEditMode: EditMode = .inactive
 
     var body: some View {
         NavigationStack {
@@ -61,11 +67,16 @@ struct ContentView: View {
                 .fileImporter(
                     isPresented: $showingImporter,
                     allowedContentTypes: importContentTypes,
-                    allowsMultipleSelection: false
+                    allowsMultipleSelection: true
                 ) { result in
-                    if case .success(let urls) = result, let url = urls.first {
-                        loadFromFile(url)
+                    if case .success(let urls) = result {
+                        importFiles(urls)
                     }
+                }
+                .alert("読み込めなかったファイル", isPresented: $showingImportError) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(importErrorMessage)
                 }
 
                 // シークバー
@@ -111,6 +122,11 @@ struct ContentView: View {
                     }
                 }
                 .padding(.top, 4)
+
+                // プレイリスト（ファイルを追加したときだけ表示）
+                if !speech.playlist.isEmpty {
+                    playlistSection
+                }
 
                 // 速度調整（1.0×〜2.0×、1.0×＝標準100%）
                 VStack(spacing: 4) {
@@ -178,7 +194,95 @@ struct ContentView: View {
             .onReceive(speech.$progress) { p in
                 if !isEditingSlider { sliderValue = p }
             }
+            // プレイリストで次の文書へ進んだときなど、読み込まれた文章を入力欄にも表示する。
+            .onChange(of: speech.fullText) { newText in
+                inputText = newText
+            }
         }
+    }
+
+    // MARK: - プレイリスト
+
+    private var playlistSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 16) {
+                Text("プレイリスト（\(speech.playlist.count)件）")
+                    .font(.subheadline.bold())
+                Spacer()
+                Button {
+                    speech.playPrevious()
+                } label: {
+                    Image(systemName: "backward.end.fill")
+                }
+                Button {
+                    speech.playNext()
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                }
+                Button(playlistEditMode.isEditing ? "完了" : "並べ替え") {
+                    playlistEditMode = playlistEditMode.isEditing ? .inactive : .active
+                }
+                .font(.subheadline)
+            }
+
+            // 左スワイプで削除、「並べ替え」中はドラッグで順番を入れ替え。
+            List {
+                ForEach(Array(speech.playlist.enumerated()), id: \.element.id) { entry in
+                    playlistRow(number: entry.offset + 1, item: entry.element)
+                }
+                .onDelete { offsets in
+                    speech.removeFromPlaylist(at: offsets)
+                }
+                .onMove { source, destination in
+                    speech.movePlaylist(from: source, to: destination)
+                }
+            }
+            .listStyle(.plain)
+            .frame(height: CGFloat(min(speech.playlist.count, 6)) * 44)
+            .environment(\.editMode, $playlistEditMode)
+
+            Text("左にスワイプで1件削除できます。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            Button(role: .destructive) {
+                showingClearConfirm = true
+            } label: {
+                Label("プレイリストを全削除", systemImage: "trash")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .confirmationDialog("プレイリストを全削除しますか？",
+                                isPresented: $showingClearConfirm,
+                                titleVisibility: .visible) {
+                Button("全削除", role: .destructive) {
+                    playlistEditMode = .inactive
+                    speech.clearPlaylist()
+                }
+                Button("キャンセル", role: .cancel) {}
+            }
+        }
+        .padding(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.secondary.opacity(0.3))
+        )
+    }
+
+    private func playlistRow(number: Int, item: PlaylistItem) -> some View {
+        let isCurrent = item.id == speech.currentItemID
+        return HStack(spacing: 8) {
+            Text("\(number).")
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Text(item.title)
+                .lineLimit(1)
+            Spacer()
+            if isCurrent {
+                Image(systemName: "speaker.wave.2.fill")
+            }
+        }
+        .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
     }
 
     /// 速度ラベル（倍率と、標準を100%とした目安の％）。
@@ -212,16 +316,26 @@ struct ContentView: View {
         return types
     }
 
-    /// C: 選択したファイル（PDF / DOCX / テキスト / RTF）からテキストを取り込む。
-    private func loadFromFile(_ url: URL) {
-        // 他アプリ由来のURLはセキュリティスコープのアクセス開始が必要。
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    /// C: 選択したファイル（PDF / DOCX / テキスト / RTF）から文章を取り出し、プレイリストの末尾に追加する。
+    private func importFiles(_ urls: [URL]) {
+        var items: [PlaylistItem] = []
+        var failed: [String] = []
+        for url in urls {
+            // 他アプリ由来のURLはセキュリティスコープのアクセス開始が必要。
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
-        guard let text = DocumentTextExtractor.text(from: url), !text.isEmpty else { return }
-        inputText = text
-        speech.load(text: text)
-        sliderValue = 0
+            if let text = DocumentTextExtractor.text(from: url), !text.isEmpty {
+                items.append(PlaylistItem(title: url.deletingPathExtension().lastPathComponent, text: text))
+            } else {
+                failed.append(url.lastPathComponent)
+            }
+        }
+        speech.addToPlaylist(items)
+        if !failed.isEmpty {
+            importErrorMessage = failed.joined(separator: "\n")
+            showingImportError = true
+        }
     }
 
     /// 音声の表示名（名前・品質、Siri音声なら「Siri」表示）。

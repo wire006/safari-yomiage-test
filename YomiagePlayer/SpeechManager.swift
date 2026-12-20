@@ -20,6 +20,10 @@ final class SpeechManager: NSObject, ObservableObject {
     @Published private(set) var progress: Double = 0
     /// 現在読み上げ対象のテキスト。
     @Published private(set) var fullText: String = ""
+    /// プレイリスト（「ファイルから読み込む」で選んだ順）。アプリを閉じると空になる。
+    @Published private(set) var playlist: [PlaylistItem] = []
+    /// 再生中のプレイリスト項目の ID（プレイリスト外の文章なら nil）。
+    @Published private(set) var currentItemID: UUID?
     /// 速度倍率を保存する UserDefaults キー。
     private static let speedKey = "yomiage.speedMultiplier"
     /// 間の長さを保存する UserDefaults キー。
@@ -163,8 +167,15 @@ final class SpeechManager: NSObject, ObservableObject {
 
     // MARK: - テキスト読み込み
 
-    /// 読み上げるテキストを設定する。
+    /// 読み上げるテキストを設定する（ペースト等、プレイリスト外の単発の文章）。
     func load(text: String) {
+        currentItemID = nil
+        loadText(text)
+        updatePlaylistCommands()
+    }
+
+    /// 文章を読み込んで、先頭・停止状態にする。
+    private func loadText(_ text: String) {
         // 進行中の読み上げがあれば、シンセサイザーごと作り直して止める。
         resetSynthesizer()
 
@@ -184,6 +195,124 @@ final class SpeechManager: NSObject, ObservableObject {
         isPlaying = false
         progress = 0
         updateNowPlaying()
+    }
+
+    // MARK: - プレイリスト
+
+    /// 再生中のプレイリスト項目の位置（プレイリスト外の文章なら nil）。
+    var currentItemIndex: Int? {
+        guard let id = currentItemID else { return nil }
+        return playlist.firstIndex { $0.id == id }
+    }
+
+    /// 末尾に追加する。プレイリストの文書を再生していなければ、追加した最初の文書を読み込む。
+    func addToPlaylist(_ items: [PlaylistItem]) {
+        guard !items.isEmpty else { return }
+        let firstNewIndex = playlist.count
+        playlist.append(contentsOf: items)
+        if currentItemIndex == nil {
+            loadItem(at: firstNewIndex, autoplay: false)
+        }
+        updatePlaylistCommands()
+        updateNowPlaying()
+    }
+
+    /// 次の文書へ（再生中なら続けて再生、停止中なら読み込みだけ）。
+    func playNext() {
+        guard !playlist.isEmpty else { return }
+        let target = currentItemIndex.map { $0 + 1 } ?? 0
+        guard target < playlist.count else { return }
+        loadItem(at: target, autoplay: isPlaying)
+    }
+
+    /// 前の文書へ。先頭の文書なら、その文書の頭に戻る。
+    func playPrevious() {
+        guard !playlist.isEmpty else { return }
+        guard let index = currentItemIndex else {
+            loadItem(at: 0, autoplay: isPlaying)
+            return
+        }
+        if index > 0 {
+            loadItem(at: index - 1, autoplay: isPlaying)
+        } else {
+            seek(toFraction: 0)
+        }
+    }
+
+    /// 指定位置の項目を削除する。再生中の文書を消した場合は、その位置に来た次の文書を読み込む。
+    func removeFromPlaylist(at offsets: IndexSet) {
+        let oldIndex = currentItemIndex
+        let wasPlaying = isPlaying
+        let removingCurrent = oldIndex.map { offsets.contains($0) } ?? false
+
+        for i in offsets.sorted(by: >) where i < playlist.count {
+            playlist.remove(at: i)
+        }
+
+        if removingCurrent, let old = oldIndex {
+            let newIndex = old - offsets.filter { $0 < old }.count
+            if newIndex < playlist.count {
+                loadItem(at: newIndex, autoplay: wasPlaying)
+            } else {
+                stopPlaylistPlayback()
+            }
+        }
+        updatePlaylistCommands()
+        updateNowPlaying()
+    }
+
+    /// 並べ替え（SwiftUI の onMove と同じ指定方法）。
+    func movePlaylist(from source: IndexSet, to destination: Int) {
+        let moving = source.sorted().map { playlist[$0] }
+        var items = playlist
+        for i in source.sorted(by: >) { items.remove(at: i) }
+        let insertAt = destination - source.filter { $0 < destination }.count
+        items.insert(contentsOf: moving, at: min(max(insertAt, 0), items.count))
+        playlist = items
+        updateNowPlaying()
+    }
+
+    /// プレイリストを全削除する。プレイリストの文書を再生中なら停止する。
+    func clearPlaylist() {
+        let playingFromPlaylist = currentItemID != nil
+        playlist.removeAll()
+        if playingFromPlaylist {
+            stopPlaylistPlayback()
+        }
+        updatePlaylistCommands()
+        updateNowPlaying()
+    }
+
+    private func loadItem(at index: Int, autoplay: Bool) {
+        guard playlist.indices.contains(index) else { return }
+        let item = playlist[index]
+        currentItemID = item.id
+        loadText(item.text)
+        if autoplay {
+            play()
+        }
+    }
+
+    /// プレイリストの再生をやめる（文章は残し、先頭・停止状態にする）。
+    private func stopPlaylistPlayback() {
+        resetSynthesizer()
+        stopSilenceKeepAlive()
+        currentItemID = nil
+        isPlaying = false
+        spokenGlobalOffset = 0
+        progress = 0
+        updateNowPlaying()
+    }
+
+    /// ロック画面の左右ボタン。2件以上あるときは「前/次の文書」、それ以外は「15秒戻る/進む」。
+    /// （iOS は左右に1組しか出さず、15秒ボタンが有効だとそちらが優先されるため切り替える）
+    private func updatePlaylistCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        let usePlaylistButtons = playlist.count >= 2
+        center.nextTrackCommand.isEnabled = usePlaylistButtons
+        center.previousTrackCommand.isEnabled = usePlaylistButtons
+        center.skipForwardCommand.isEnabled = !usePlaylistButtons
+        center.skipBackwardCommand.isEnabled = !usePlaylistButtons
     }
 
     // MARK: - 再生コントロール
@@ -343,6 +472,27 @@ final class SpeechManager: NSObject, ObservableObject {
 
     private func finishPlayback() {
         cancelPendingAdvance()
+
+        // プレイリストの文書を読み終えたら、次の文書を続けて再生する。
+        // （読み上げ完了の通知の最中にシンセサイザーを作り直さないよう、次のループで行う）
+        if let index = currentItemIndex, index + 1 < playlist.count {
+            let nextID = playlist[index + 1].id
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let next = self.playlist.firstIndex(where: { $0.id == nextID }) {
+                    self.loadItem(at: next, autoplay: self.isPlaying)
+                } else {
+                    self.endPlayback()   // 待っている間に次の文書が削除された
+                }
+            }
+            return
+        }
+
+        endPlayback()
+    }
+
+    /// 最後まで読み終えた状態にして止める。
+    private func endPlayback() {
         stopSilenceKeepAlive()
         isPlaying = false
         spokenGlobalOffset = totalChars
@@ -401,6 +551,15 @@ final class SpeechManager: NSObject, ObservableObject {
             self?.skip(by: -15); return .success
         }
 
+        // プレイリストの前/次の文書（2件以上のときだけ有効にする）
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            self?.playNext(); return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            self?.playPrevious(); return .success
+        }
+        updatePlaylistCommands()
+
         // ★ ロック画面のシークバー（スクラブ）を有効化する。
         center.changePlaybackPositionCommand.isEnabled = true
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
@@ -416,8 +575,13 @@ final class SpeechManager: NSObject, ObservableObject {
 
     private func updateNowPlaying() {
         var info: [String: Any] = [:]
-        info[MPMediaItemPropertyTitle] = "ページの読み上げ"
-        info[MPMediaItemPropertyArtist] = "Yomiage Player"
+        if let index = currentItemIndex {
+            info[MPMediaItemPropertyTitle] = playlist[index].title
+            info[MPMediaItemPropertyArtist] = "プレイリスト \(index + 1)/\(playlist.count)"
+        } else {
+            info[MPMediaItemPropertyTitle] = "ページの読み上げ"
+            info[MPMediaItemPropertyArtist] = "Yomiage Player"
+        }
         info[MPMediaItemPropertyPlaybackDuration] = duration
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedTime
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
